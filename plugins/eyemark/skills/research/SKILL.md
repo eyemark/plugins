@@ -62,5 +62,5 @@ lists curated precedents for the patterns that match the feature's parts.
 
 ## Next
 
-Go back to `shape`, step 5: put the table in the brief and cite each precedent in the decisions it
+Go back to `discovery`, step 5: put the table in the brief and cite each precedent in the decisions it
 informed.

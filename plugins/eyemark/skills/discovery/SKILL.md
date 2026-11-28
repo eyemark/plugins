@@ -1,9 +1,9 @@
 ---
-name: shape
-description: Shape a feature before anyone builds it. Use when a ticket, Slack thread, or idea is about to become UI, when someone asks "how should this work?", or before an agent starts building a user-facing feature. Produces a short feature brief (job, objects, placement, patterns, states, disclosure, copy, open questions) grounded in the product's context and the Eyemark principles.
+name: discovery
+description: Discovery for a feature before anyone builds it, to decide what it is, where it lives and how it is structured. Use before creating a new screen, page, route or flow, or redesigning one that exists, when a ticket, Slack thread, or idea is about to become UI, when someone asks "how should this work?", or before an agent starts building a user-facing feature. Not for small changes to a screen that exists. Produces a short feature brief (job, objects, placement, patterns, states, disclosure, copy, open questions) grounded in the product's context and the Eyemark principles.
 ---
 
-# Shape
+# Discovery
 
 Most UX damage happens before the first line of code. By the time an agent is picking
 components, it has already decided this is a modal, and that the record gets edited
@@ -24,6 +24,20 @@ enough to build against, and the thing `critique` will check the result against.
   open any whose `applies_when` or `use_when` matches the feature.
 - The running product, if you can reach it: look at the screens this feature touches
   before deciding anything about them. They are the best record of how it already works.
+
+## Ask little
+
+Answer what you can yourself first: the repository, its docs, the ticket and its comments, the
+running product. Ask the person only what would change where the feature lives or how it's
+structured, and only when nothing you can read answers it: at most two questions, before
+building. Everything else is a call you make, or an open question with your answer.
+
+## A redesign
+
+A screen that exists is evidence, not a decision: most of it was someone's first pass. Read it
+for the job it serves, the objects it touches and how people reach it, then work through the
+steps as if it were new. Keep what clears the floor and what a person decided; say in one line
+each thing you change and why.
 
 ## Steps
 
@@ -135,7 +149,10 @@ Keep it under a screen. If the brief is long, the feature is probably two featur
 
 ## Where this runs
 
-- **In Claude Code**, before building: write the brief, then build against it.
+- **In Claude Code**, before building: write the brief, then build against it. Put it in the spec
+  or ticket the work comes from, as a section of it, not a new document; with neither, in your
+  reply. Eyemark's plugin asks for it when the agent is about to create a page or route file, or
+  rewrite most of one, in a session with no discovery.
 - **On a Linear ticket**: post the brief as a comment, with open questions at the top.
 - **In a Slack thread**: answer with the job, where it lives, and the open questions.
   Offer the full brief rather than pasting it.

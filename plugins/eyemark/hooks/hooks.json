@@ -1,9 +1,19 @@
 {
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit",
+        "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/eyemark-hook.mjs\" screen", "timeout": 10 }]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "Edit|Write|MultiEdit",
         "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/eyemark-hook.mjs\" edit", "timeout": 30 }]
+      },
+      {
+        "matcher": "Skill|mcp__.*eyemark.*__get_method",
+        "hooks": [{ "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/eyemark-hook.mjs\" discovered", "timeout": 10 }]
       },
       {
         "matcher": "mcp__.*eyemark.*__measure",

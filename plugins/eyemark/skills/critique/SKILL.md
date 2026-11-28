@@ -14,7 +14,7 @@ screen.
 - **What to review.** A URL or route on a running app, or a PR. For a PR, read the diff
   to find which routes and components changed, then start the app (or use the preview
   deployment) and review those routes.
-- **The brief**, if `shape` produced one. Findings against the brief come first.
+- **The brief**, if `discovery` produced one. Findings against the brief come first.
 - **Product context.** Whatever the company gives you about the product (a company
   context layer, docs, a PRODUCT.md): its nouns, where things are edited, decisions
   already made. If there's none, the existing screens are the context.

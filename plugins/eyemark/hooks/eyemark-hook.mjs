@@ -1,8 +1,14 @@
 #!/usr/bin/env node
-// Eyemark's hooks for Claude Code (docs/local-first.md, step 3). One script, four events:
+// Eyemark's hooks for Claude Code (docs/local-first.md, step 3). One script, six events:
 //
 //   prompt    UserPromptSubmit. Notes which UI files git already sees as changed, and HEAD: what
-//             wasn't the agent's doing in the turn that starts.
+//             wasn't the agent's doing in the turn that starts. A typed /eyemark:discovery counts
+//             as discovery done; a prompt that asks for a redesign gets a reminder to run it.
+//   screen    PreToolUse on Write, Edit and MultiEdit. A new screen (a page or route file that
+//             doesn't exist yet), or most of an existing one rewritten, in a session with no
+//             discovery: refused once, asking for a brief first. The same call a second time goes
+//             through, so it never traps anyone.
+//   discovered  PostToolUse on the Skill tool and Eyemark's get_method. Notes discovery done.
 //   edit      PostToolUse on Edit, Write and MultiEdit. A UI file the code checks read goes to
 //             check_code through the running @eyemark/mcp server's socket; errors come back to
 //             the agent at once. Every UI file edited is noted for the stop check.
@@ -38,6 +44,25 @@ const MEASURE_ONLY = /\.(vue|svelte|astro)$/;
 // Matched on the path inside the project, never on the folders above it.
 const NOT_UI = /(^|\/)(node_modules|dist|build|\.next|out|coverage)\/|\.(test|spec|stories|config)\.[cm]?[jt]sx?$|(^|\/)(tests?|__tests__|scripts)\//;
 const RENDERS = /(\breturn|=>)\s*\(?\s*<[A-Za-z>]|\bcreateRoot\s*\(|\bdocument\.(querySelector|getElementById|createElement|body|documentElement)\b|\.innerHTML\s*=|\.classList\.(add|remove|toggle)\s*\(/;
+
+// A new screen, by the routing conventions of the frameworks that have them. Matched on the path
+// inside the project, after NOT_UI. Expo's app/ folder can't be told from a Next one, so only
+// Next's page files count there.
+const SCREEN = [
+  /(^|\/)app\/(.+\/)?page\.(tsx|jsx|js|mdx)$/, // Next app router
+  /(^|\/)pages\/(?!api\/)(.+\/)?[^_/][^/]*\.(tsx|jsx|js|vue|astro)$/, // Next pages router, Nuxt, Astro
+  /(^|\/)routes\/(.+\/)?\+page\.svelte$/, // SvelteKit
+  /(^|\/)app\/routes\/([^/]+\/)*[^/]+\.(tsx|jsx)$/, // React Router, Remix
+  /(^|\/)src\/routes\/([^-/][^/]*\/)*(?!__root\.)[^-/][^/]*\.(tsx|jsx)$/, // TanStack Router (- marks a file that isn't a route)
+];
+const isScreen = (rel) => !NOT_UI.test(rel) && !/\.(server|client)\.[jt]sx?$/.test(rel) && SCREEN.some((re) => re.test(rel));
+// The skill, or the method by MCP. It was called shape until December 2026.
+const DISCOVERY = /^(eyemark:)?(discovery|shape)$/;
+// A prompt asking for a screen to be redone, in English or Spanish.
+const REDESIGN = /\b(re-?design\w*|revamp\w*|overhaul\w*|rework\w*|from scratch|redise[ñn]\w*|rehac\w*|rehaz\w*|desde cero)\b/i;
+// Most of a screen rewritten: at least this share of its lines, in a file at least this long.
+const REWRITE_SHARE = 0.5;
+const REWRITE_MIN_LINES = 20;
 
 const MAX_ERRORS = 8;
 const MAX_FILES = 40;
@@ -85,7 +110,7 @@ function ownFolder(dir) {
 // asked, what each file was when last checked, and git as the turn began.
 const noteFile = (session) => path.join(NOTES, `${String(session).replace(/[^\w.-]/g, "_")}.json`);
 function readNotes(session) {
-  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, checked: {} };
+  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0 };
   const file = noteFile(session);
   if (!ours(file, "isFile")) return empty;
   try {
@@ -172,6 +197,14 @@ function real(p) {
   } catch {
     return p;
   }
+}
+
+// A file that doesn't exist yet, perhaps in folders that don't either: the real path of the
+// nearest folder that does, and the rest as given.
+function realNew(p) {
+  let dir = p;
+  while (!fs.existsSync(dir) && path.dirname(dir) !== dir) dir = path.dirname(dir);
+  return path.join(real(dir), path.relative(dir, p));
 }
 
 // The project a file is in: its git repository, else the session's folder when it holds the file.
@@ -293,6 +326,94 @@ function onPrompt(h) {
   if (notes.open && notes.base) noteChanges(notes, changedSince(notes.base));
   notes.base = snapshot(h.cwd);
   notes.open = true;
+  let nudge;
+  if (typeof h.prompt === "string") {
+    if (/^\s*\/(eyemark:)?(discovery|shape)\b/.test(h.prompt)) notes.discoveredAt = Date.now();
+    else if (REDESIGN.test(h.prompt) && !notes.discoveredAt && !notes.redesignNudgedAt) {
+      notes.redesignNudgedAt = Date.now();
+      nudge = {
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext:
+            "Eyemark: this reads as a redesign. A screen that exists isn't a decision someone made: before changing its structure, run the discovery skill (/eyemark:discovery, or get_method discovery) on it as if it were new, and decide where it lives and how it's built again. If the request is only about how it looks or reads, skip it.",
+        },
+      };
+    }
+  }
+  writeNotes(h.session_id, notes);
+  if (nudge) say(nudge);
+}
+
+// Lines that carry something: a rewrite is measured on these.
+const lines = (text) => String(text).split("\n").map((l) => l.trim()).filter(Boolean);
+
+// How much of an existing screen this call replaces, from 0 to 1.
+function replaced(h, file) {
+  let text;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > MAX_BYTES) return 0;
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return 0;
+  }
+  const now = lines(text);
+  if (now.length < REWRITE_MIN_LINES) return 0;
+  const input = h.tool_input;
+  if (h.tool_name === "Write") {
+    const next = new Set(lines(input.content ?? ""));
+    return now.filter((l) => !next.has(l)).length / now.length;
+  }
+  const edits = h.tool_name === "MultiEdit" ? input.edits ?? [] : [input];
+  const gone = edits.reduce((n, e) => {
+    const old = typeof e?.old_string === "string" ? e.old_string : "";
+    const times = old && e.replace_all ? text.split(old).length - 1 : 1;
+    return n + lines(old).length * times;
+  }, 0);
+  return Math.min(1, gone / now.length);
+}
+
+// Before a new screen is written, or most of one rewritten: discovery first, once a session. Small
+// changes never get here.
+function onScreen(h) {
+  if (typeof h.tool_input?.file_path !== "string") return;
+  const asked = path.resolve(h.cwd || process.cwd(), h.tool_input.file_path);
+  const exists = fs.existsSync(asked);
+  if (!exists && h.tool_name !== "Write") return;
+  const file = exists ? real(asked) : realNew(asked);
+  const root = projectOf(file, h.cwd);
+  if (!root) return;
+  const rel = slashes(path.relative(root, file));
+  if (!isScreen(rel)) return;
+  const notes = readNotes(h.session_id);
+  if (notes.discoveredAt || notes.discoveryAskedAt) return;
+  const share = exists ? replaced(h, file) : 1;
+  if (share < REWRITE_SHARE) return;
+  notes.discoveryAskedAt = Date.now();
+  writeNotes(h.session_id, notes);
+  const what = exists
+    ? `${plain(rel)} is being mostly rewritten (${Math.round(share * 100)}% of its lines), and no discovery has run this session. A screen that exists isn't a decision someone made: a redesign decides again where it lives and how it's structured, the decisions that are expensive to change later.`
+    : `${plain(rel)} is a new screen, and no discovery has run this session. Where it lives and how it's structured are the decisions that are expensive to change later, so make them before writing it.`;
+  say({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: [
+        `Eyemark: ${what}`,
+        "Run the discovery skill (/eyemark:discovery, or get_method discovery) on what the person asked for. Answer what you can yourself, from the repository, its docs and the ticket. Ask the person only what would change where this screen lives or how it's structured and nothing you can read answers: at most two questions. Everything else goes under Open questions with your answer.",
+        "Put the brief in the spec or ticket this work comes from, as a section; with neither, in your reply. Then make this change again.",
+        `If this isn't a ${exists ? "redesign (a refactor, a move, formatting)" : "new screen (a redirect, a stub, a file moved)"}, say so in one line and make it again: Eyemark asks once a session.`,
+      ].join("\n"),
+    },
+  });
+}
+
+function onDiscovered(h) {
+  const input = h.tool_input ?? {};
+  const name = h.tool_name === "Skill" ? input.skill ?? input.command : input.name;
+  if (typeof name !== "string" || !DISCOVERY.test(name.trim().replace(/^\//, ""))) return;
+  const notes = readNotes(h.session_id);
+  notes.discoveredAt = Date.now();
   writeNotes(h.session_id, notes);
 }
 
@@ -330,9 +451,16 @@ function passed(response) {
   if (r && typeof r === "object") {
     if (r.structuredContent?.pass === true) return true;
     const content = Array.isArray(r) ? r : r.content;
-    if (Array.isArray(content)) return content.some((c) => typeof c?.text === "string" && /^PASS\b/m.test(c.text));
+    if (Array.isArray(content)) return content.some((c) => typeof c?.text === "string" && passedText(c.text));
   }
-  return typeof r === "string" && /^PASS\b/m.test(r);
+  return typeof r === "string" && passedText(r);
+}
+// A text answer: measure's report (a PASS line), or its result as JSON ({"pass": true, …}), which
+// is how the local server answers.
+function passedText(text) {
+  if (/^PASS\b/m.test(text)) return true;
+  const json = safeParse(text);
+  return json?.pass === true || json?.structuredContent?.pass === true;
 }
 function safeParse(s) {
   try {
@@ -385,7 +513,7 @@ async function onStop(h) {
 
 try {
   const h = await input();
-  const on = { prompt: onPrompt, edit: onEdit, measured: onMeasured, stop: onStop }[process.argv[2]];
+  const on = { prompt: onPrompt, screen: onScreen, discovered: onDiscovered, edit: onEdit, measured: onMeasured, stop: onStop }[process.argv[2]];
   if (on && ownFolder(RUN_DIR) && ownFolder(NOTES)) await on(h);
 } catch {
   // Never in the agent's way.

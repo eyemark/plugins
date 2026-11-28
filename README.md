@@ -2,9 +2,10 @@
 
 A senior designer in your coding agent.
 
+- **Before a new screen or a redesign**, when the agent is about to create a page or route file, or rewrite most of one, and no discovery has run this session, it's stopped once and asked for a short brief first (the `discovery` skill): where the screen lives and how it's built are the decisions that cost most to change later, and a screen that exists isn't one someone necessarily made. It answers what it can from the repository and asks you at most two questions. Small changes to screens that exist are never stopped; asking for a redesign in your message gets it a reminder.
 - **After an edit to a UI file**, Eyemark's code checks run on that file and their errors go straight back to the agent: focus styles, field sizes, labels, transitions, icon buttons, copy.
 - **Before the agent says it's done**, it's asked once to measure the pages it changed on your dev server, in a real browser at desktop and phone width. In a git repository, UI files it changed with shell commands are found and checked then too.
-- **The skills:** `shape` before building, `critique` after, `fix`, and `research`.
+- **The skills:** `discovery` before building, `critique` after, `fix`, and `research`.
 - **When Eyemark misses something** you can see on a screen, `/eyemark:missed` and what you saw, in your words. It adds where on the screen, shows you what it will send, and sends it to the Eyemark team.
 
 Your code and your dev server stay on your machine.
