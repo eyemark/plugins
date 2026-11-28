@@ -101,7 +101,10 @@ A single page or slide deck, not part of an app: skip objects, where it lives, s
 
 10. **Calls.** Collect every `escalate` condition you hit in steps 1 to 9. Make each call
     and write it in the brief with its reason. They don't hold up building: the person
-    reads them and can say no.
+    reads them and can say no. A call that is visual and genuinely open (where something
+    lives, how dense it is, a side panel or a page) is easier to decide by looking: offer to
+    build the two strongest directions behind a throwaway switcher (the `ideas` skill), and
+    make the call with Eyemark's recommendation if the person doesn't want to.
 
 ## Output
 

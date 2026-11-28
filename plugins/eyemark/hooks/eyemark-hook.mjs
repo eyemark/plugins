@@ -4,6 +4,8 @@
 //   prompt    UserPromptSubmit. Notes which UI files git already sees as changed, and HEAD: what
 //             wasn't the agent's doing in the turn that starts. A typed /eyemark:discovery counts
 //             as discovery done; a prompt that asks for a redesign gets a reminder to run it.
+//             While the ideas skill's switcher is in a file, each prompt reminds the agent to
+//             clear it once the person chooses.
 //   screen    PreToolUse on Write, Edit and MultiEdit. A new screen (a page or route file that
 //             doesn't exist yet), or most of an existing one rewritten, in a session with no
 //             discovery: refused once, asking for a brief first. The same call a second time goes
@@ -92,6 +94,10 @@ const TASK_SKILLS = [
   },
 ];
 
+// The mark on the ideas skill's throwaway switcher, and the code check that finds one left in.
+const SWITCHER = "data-eyemark-variants";
+const SWITCHER_CHECK = "quality/variant-switcher";
+
 const MAX_ERRORS = 8;
 const MAX_FILES = 40;
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -138,7 +144,7 @@ function ownFolder(dir) {
 // asked, what each file was when last checked, and git as the turn began.
 const noteFile = (session) => path.join(NOTES, `${String(session).replace(/[^\w.-]/g, "_")}.json`);
 function readNotes(session) {
-  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0, loaded: {}, named: {} };
+  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0, loaded: {}, named: {}, variants: [] };
   const file = noteFile(session);
   if (!ours(file, "isFile")) return empty;
   try {
@@ -207,7 +213,9 @@ async function checkCode(args) {
     if (Date.now() >= until) break;
     try {
       const out = await ask(server.socket, { tool: "check_code", args }, until - Date.now());
-      if (Array.isArray(out?.structuredContent?.errors)) return out.structuredContent.errors;
+      // The ideas skill's switcher is meant to be there while the person chooses: the review of
+      // the pull request reports it, the prompt hook reminds the agent, edits aren't stopped.
+      if (Array.isArray(out?.structuredContent?.errors)) return out.structuredContent.errors.filter((e) => e.check !== SWITCHER_CHECK);
     } catch {
       // That one didn't answer: try the next.
     }
@@ -341,6 +349,7 @@ function changedSince(base) {
 function noteChanges(notes, changes) {
   for (const { file, at } of changes) {
     if (!notes.edited.includes(file)) notes.edited.push(file);
+    if (!notes.variants?.includes(file) && holdsSwitcher(file)) (notes.variants ??= []).push(file);
     notes.editedAt = Math.max(notes.editedAt, at);
   }
 }
@@ -368,8 +377,27 @@ function onPrompt(h) {
       };
     }
   }
+  // Directions still behind a switcher: this message may be the person's choice.
+  notes.variants = (notes.variants ?? []).filter(holdsSwitcher);
+  const context = [nudge?.hookSpecificOutput.additionalContext];
+  if (notes.variants.length) {
+    const from = real(h.cwd || process.cwd());
+    const names = notes.variants.map((f) => plain(path.relative(from, f) || f)).join(", ");
+    context.push(`Eyemark: the ideas skill's switcher (${SWITCHER}) is still in ${names}. If this message chooses a direction, keep that one, delete the switcher and the directions that weren't chosen, record the choice in the brief under Calls made, and run check_code and measure. If it doesn't, leave them.`);
+  }
   writeNotes(h.session_id, notes);
-  if (nudge) say(nudge);
+  const text = context.filter(Boolean).join("\n\n");
+  if (text) say({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: text } });
+}
+
+// The file still holds the ideas skill's switcher.
+function holdsSwitcher(file) {
+  try {
+    const st = fs.statSync(file);
+    return st.isFile() && st.size <= MAX_BYTES && fs.readFileSync(file, "utf8").includes(SWITCHER);
+  } catch {
+    return false;
+  }
 }
 
 // Lines that carry something: a rewrite is measured on these.
@@ -456,6 +484,7 @@ async function onEdit(h) {
   if (!isUi(root, rel)) return;
   const notes = readNotes(h.session_id);
   if (!notes.edited.includes(file)) notes.edited.push(file);
+  if (!notes.variants?.includes(file) && holdsSwitcher(file)) (notes.variants ??= []).push(file);
   notes.editedAt = Date.now();
   const hint = taskSkill(file, notes);
   writeNotes(h.session_id, notes);
