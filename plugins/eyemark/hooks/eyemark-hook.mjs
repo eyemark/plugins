@@ -8,10 +8,13 @@
 //             doesn't exist yet), or most of an existing one rewritten, in a session with no
 //             discovery: refused once, asking for a brief first. The same call a second time goes
 //             through, so it never traps anyone.
-//   discovered  PostToolUse on the Skill tool and Eyemark's get_method. Notes discovery done.
+//   discovered  PostToolUse on the Skill tool and Eyemark's get_method. Notes discovery done, and
+//             which of Eyemark's skills the session has loaded.
 //   edit      PostToolUse on Edit, Write and MultiEdit. A UI file the code checks read goes to
 //             check_code through the running @eyemark/mcp server's socket; errors come back to
-//             the agent at once. Every UI file edited is noted for the stop check.
+//             the agent at once. Every UI file edited is noted for the stop check. A file that
+//             holds what a task skill covers names it, once a session: a table, the data-views
+//             skill unless it's loaded; a form, the design skill's forms guide.
 //   measured  PostToolUse on Eyemark's measure. A PASS is noted.
 //   stop      Stop. Finds in git what changed this turn without the edit hook seeing it (Bash,
 //             scripts), and checks it. Errors there, or UI files changed since measure last
@@ -64,6 +67,31 @@ const REDESIGN = /\b(re-?design\w*|revamp\w*|overhaul\w*|rework\w*|from scratch|
 const REWRITE_SHARE = 0.5;
 const REWRITE_MIN_LINES = 20;
 
+// Task skills the edit hook names when an edited file holds what they cover, so nobody has to
+// know their names: a skill of its own, or a guide inside the design skill. Matched on the file's
+// text; each is named once a session.
+const TABLE = /<(table|thead|Table|DataTable|DataGrid|AgGridReact)\b|\buseReactTable\s*\(|\bColumnDef\b|\bcreateColumnHelper\s*\(|role=["']grid["']/;
+const FORM = /<form\b|<Form\b|\buseForm\s*\(|\bFormField\b|\bonSubmit=|\bzodResolver\b/;
+const FIELD = /<(input|textarea|select|Input|Textarea|Select|Checkbox|RadioGroup|Switch|Combobox|DatePicker)\b/g;
+const TASK_SKILLS = [
+  {
+    id: "data-views",
+    skill: "data-views",
+    holds: "a table or a data grid",
+    covers: "columns, filters in the URL, the empty, loading and error states, opening and acting on rows",
+    test: (text) => TABLE.test(text),
+  },
+  {
+    // A form, or two fields outside a table (a table's checkboxes and search are data-views').
+    id: "design/forms",
+    skill: "design",
+    guide: "guides/forms.md",
+    holds: "a form",
+    covers: "the questions, labels and hints, choosing controls, when to validate, error messages, submitting and leaving",
+    test: (text) => FORM.test(text) || (!TABLE.test(text) && (text.match(FIELD) ?? []).length >= 2),
+  },
+];
+
 const MAX_ERRORS = 8;
 const MAX_FILES = 40;
 const MAX_BYTES = 2 * 1024 * 1024;
@@ -110,7 +138,7 @@ function ownFolder(dir) {
 // asked, what each file was when last checked, and git as the turn began.
 const noteFile = (session) => path.join(NOTES, `${String(session).replace(/[^\w.-]/g, "_")}.json`);
 function readNotes(session) {
-  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0 };
+  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0, loaded: {}, named: {} };
   const file = noteFile(session);
   if (!ours(file, "isFile")) return empty;
   try {
@@ -411,9 +439,11 @@ function onScreen(h) {
 function onDiscovered(h) {
   const input = h.tool_input ?? {};
   const name = h.tool_name === "Skill" ? input.skill ?? input.command : input.name;
-  if (typeof name !== "string" || !DISCOVERY.test(name.trim().replace(/^\//, ""))) return;
+  if (typeof name !== "string") return;
+  const skill = name.trim().replace(/^\//, "");
   const notes = readNotes(h.session_id);
-  notes.discoveredAt = Date.now();
+  if (h.tool_name === "Skill") notes.loaded[skill.replace(/^eyemark:/, "")] = Date.now();
+  if (DISCOVERY.test(skill)) notes.discoveredAt = Date.now();
   writeNotes(h.session_id, notes);
 }
 
@@ -427,22 +457,45 @@ async function onEdit(h) {
   const notes = readNotes(h.session_id);
   if (!notes.edited.includes(file)) notes.edited.push(file);
   notes.editedAt = Date.now();
+  const hint = taskSkill(file, notes);
   writeNotes(h.session_id, notes);
-  if (MEASURE_ONLY.test(rel)) return;
+  const quiet = () => hint && say({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: hint } });
+  if (MEASURE_ONLY.test(rel)) return quiet();
   const was = fingerprint(file);
   const errors = await checkCode({ files: [file] });
-  if (!errors) return;
+  if (!errors) return quiet();
   // Read again: another hook may have written while check_code ran.
   const latest = readNotes(h.session_id);
   latest.checked[file] = was;
   writeNotes(h.session_id, latest);
-  if (!errors.length) return;
+  if (!errors.length) return quiet();
   const lines = errors.slice(0, MAX_ERRORS).map((e) => `- ${e.check} line ${e.line}: ${e.message}${e.fix ? ` Fix: ${e.fix}` : ""}`);
   const more = errors.length > MAX_ERRORS ? `\n…and ${errors.length - MAX_ERRORS} more: call check_code on the file to see them.` : "";
   say({
     decision: "block",
-    reason: `Eyemark found ${plural(errors.length, "error")} in ${plain(path.basename(file))} (check_code):\n${lines.join("\n")}${more}\nFix ${errors.length === 1 ? "it" : "them"} now; the file is checked again after your next edit.`,
+    reason: `Eyemark found ${plural(errors.length, "error")} in ${plain(path.basename(file))} (check_code):\n${lines.join("\n")}${more}\nFix ${errors.length === 1 ? "it" : "them"} now; the file is checked again after your next edit.${hint ? `\n\n${hint}` : ""}`,
   });
+}
+
+// The task skill this file calls for, named once a session and never when it's loaded; noted in
+// `notes`, which the caller writes.
+function taskSkill(file, notes) {
+  let text;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile() || st.size > MAX_BYTES) return undefined;
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return undefined;
+  }
+  // A skill already loaded isn't named again; a guide still is, once: the index alone doesn't
+  // put the guide in front of the agent.
+  const match = TASK_SKILLS.find((t) => !(notes.loaded[t.skill] && !t.guide) && !notes.named[t.id] && t.test(text));
+  if (!match) return undefined;
+  notes.named[match.id] = Date.now();
+  const name = plain(path.basename(file));
+  if (match.guide) return `Eyemark: ${name} holds ${match.holds}. Load the ${match.skill} skill (/eyemark:${match.skill}) and follow its guide ${match.guide} for this part: ${match.covers}. Eyemark names it once a session.`;
+  return `Eyemark: ${name} holds ${match.holds}. Load the ${match.skill} skill (/eyemark:${match.skill}) and follow it for this view: ${match.covers}. Eyemark names it once a session.`;
 }
 
 // measure's answer, however the agent got it: structured, or the text's PASS line.
