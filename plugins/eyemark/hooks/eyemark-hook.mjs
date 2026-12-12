@@ -17,10 +17,12 @@
 //             the agent at once. Every UI file edited is noted for the stop check. A file that
 //             holds what a task skill covers names it, once a session: a table, the data-views
 //             skill unless it's loaded; a form, the design skill's forms guide.
-//   measured  PostToolUse on Eyemark's measure. A PASS is noted.
+//   measured  PostToolUse on Eyemark's measure. A PASS is noted; so is a run that couldn't get
+//             past the app's sign-in.
 //   stop      Stop. Finds in git what changed this turn without the edit hook seeing it (Bash,
 //             scripts), and checks it. Errors there, or UI files changed since measure last
-//             passed: block once, with what to do.
+//             passed: block once, with what to do. When measure can't sign in, it says so once a
+//             session instead, and stops asking until a run gets in.
 //
 // It never fails the agent's turn: anything unexpected (no server running, a timeout, a file it
 // can't read) ends in silence. What it reads: the hook's input, its notes, the UI files changed,
@@ -144,7 +146,7 @@ function ownFolder(dir) {
 // asked, what each file was when last checked, and git as the turn began.
 const noteFile = (session) => path.join(NOTES, `${String(session).replace(/[^\w.-]/g, "_")}.json`);
 function readNotes(session) {
-  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0, loaded: {}, named: {}, variants: [] };
+  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, blockedAt: 0, blockedToldAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0, loaded: {}, named: {}, variants: [] };
   const file = noteFile(session);
   if (!ours(file, "isFile")) return empty;
   try {
@@ -527,22 +529,29 @@ function taskSkill(file, notes) {
   return `Eyemark: ${name} holds ${match.holds}. Load the ${match.skill} skill (/eyemark:${match.skill}) and follow it for this view: ${match.covers}. Eyemark names it once a session.`;
 }
 
-// measure's answer, however the agent got it: structured, or the text's PASS line.
-function passed(response) {
-  const r = typeof response === "string" ? safeParse(response) ?? response : response;
-  if (r && typeof r === "object") {
-    if (r.structuredContent?.pass === true) return true;
-    const content = Array.isArray(r) ? r : r.content;
-    if (Array.isArray(content)) return content.some((c) => typeof c?.text === "string" && passedText(c.text));
-  }
-  return typeof r === "string" && passedText(r);
-}
-// A text answer: measure's report (a PASS line), or its result as JSON ({"pass": true, …}), which
-// is how the local server answers.
-function passedText(text) {
-  if (/^PASS\b/m.test(text)) return true;
-  const json = safeParse(text);
-  return json?.pass === true || json?.structuredContent?.pass === true;
+// measure's answer, however Claude Code hands it over: for a tool with structured content, that
+// content serialised to a JSON string ("{\"pass\":true,…}"); else the content array of text
+// blocks, whose text is the report (a PASS line) or the result as JSON; or the whole MCP result.
+// Each is unwrapped into the objects and texts it holds.
+function answer(response) {
+  const objects = [];
+  const texts = [];
+  const visit = (v, depth) => {
+    if (depth > 3 || v == null) return;
+    if (typeof v === "string") {
+      const json = safeParse(v);
+      if (json && typeof json === "object") return visit(json, depth + 1);
+      texts.push(v);
+    } else if (Array.isArray(v)) {
+      for (const c of v) visit(typeof c?.text === "string" ? c.text : c, depth + 1);
+    } else if (typeof v === "object") {
+      objects.push(v);
+      if (v.structuredContent) visit(v.structuredContent, depth + 1);
+      if (v.content) visit(v.content, depth + 1);
+    }
+  };
+  visit(response, 0);
+  return { objects, texts };
 }
 function safeParse(s) {
   try {
@@ -552,11 +561,43 @@ function safeParse(s) {
   }
 }
 
+function passed({ objects, texts }) {
+  return objects.some((o) => o.pass === true) || texts.some((t) => /^PASS\b/m.test(t));
+}
+
+// measure couldn't get past the app's sign-in: a gate that sent it to the sign-in page (or a
+// session or login that didn't hold), or no saved session or login file where one was named. The
+// gate's own words (src/access.ts gateMessage, src/measure-tool.ts signedIn), first sentence.
+const SIGN_IN = /sign-in|sign(ed)? (us )?in|\bsession\b|\blog ?in\b|password/i;
+// Claude Code puts "Error: " before the text of a tool's error.
+const NO_ACCESS = /^(Error: )?(No saved session at|No login file at|storage_state takes|login takes) /;
+function signInBlocked({ objects, texts }) {
+  const why = [];
+  for (const o of objects) for (const e of Array.isArray(o.errors) ? o.errors : []) if (e?.check === "access/gate" && typeof e.message === "string") why.push(e.message);
+  for (const t of texts) {
+    if (NO_ACCESS.test(t.trim())) why.push(t.trim().replace(/^Error: /, ""));
+    for (const m of t.matchAll(/access\/gate\b[^:\n]*:\s*([^\n]+)/g)) why.push(m[1]);
+  }
+  const hit = why.find((w) => SIGN_IN.test(w));
+  return hit && plain(hit.split(/(?<=\.)\s/)[0]).slice(0, 200);
+}
+
 function onMeasured(h) {
-  if (!passed(h.tool_response)) return;
+  const got = answer(h.tool_response);
   const notes = readNotes(h.session_id);
-  notes.measuredAt = Date.now();
-  notes.edited = [];
+  const blocked = !passed(got) && signInBlocked(got);
+  if (passed(got)) {
+    notes.measuredAt = Date.now();
+    notes.edited = [];
+  }
+  if (blocked) {
+    notes.blockedAt = Date.now();
+    notes.blockedWhy = blocked;
+  } else if (got.objects.some((o) => typeof o.pass === "boolean") || got.texts.some((t) => /^(PASS|FAIL)\b/m.test(t))) {
+    // It got in and measured: whatever an earlier run said about signing in no longer holds.
+    notes.blockedAt = 0;
+    delete notes.blockedWhy;
+  }
   writeNotes(h.session_id, notes);
 }
 
@@ -577,12 +618,22 @@ async function onStop(h) {
       const more = errors.length > MAX_ERRORS ? `\n…and ${errors.length - MAX_ERRORS} more: call check_code on the files to see them.` : "";
       reasons.push(`Eyemark found ${plural(errors.length, "error")} in files changed this turn (check_code):\n${lines.join("\n")}${more}\nFix ${errors.length === 1 ? "it" : "them"}.`);
     }
-    // Changed since measure passed, and since we last asked.
+    // Changed since measure passed, and since we last asked: asked once and nothing edited since
+    // says nothing.
     if (notes.edited.length && notes.editedAt > Math.max(notes.measuredAt, notes.askedAt)) {
-      notes.askedAt = Date.now();
-      const from = real(h.cwd || process.cwd());
-      const names = notes.edited.slice(-5).map((f) => plain(path.relative(from, f) || f));
-      reasons.push(`Eyemark: UI files changed (${names.join(", ")}${notes.edited.length > 5 ? ", …" : ""}) and measure hasn't passed since. Before saying the work is done: make sure the dev server is running (start it in the background if it isn't), call measure on it with the routes these files touch, and fix every error until it passes. If the dev server can't start, say why measure didn't run.`);
+      if (notes.blockedAt > notes.askedAt) {
+        // measure ran since we last asked and couldn't sign in: asking again would change nothing.
+        // Said once a session; until a run gets in, no more asking.
+        if (!notes.blockedToldAt) {
+          notes.blockedToldAt = Date.now();
+          reasons.push(`Eyemark: measure can't sign in on this server: run \`eyemark login\` once (saves a session for \`$EYEMARK_STORAGE_STATE\`), or say in one line at the end that it didn't run.${notes.blockedWhy ? ` (${notes.blockedWhy})` : ""}`);
+        }
+      } else {
+        notes.askedAt = Date.now();
+        const from = real(h.cwd || process.cwd());
+        const names = notes.edited.slice(-5).map((f) => plain(path.relative(from, f) || f));
+        reasons.push(`Eyemark: UI files changed (${names.join(", ")}${notes.edited.length > 5 ? ", …" : ""}) and measure hasn't passed since. Before saying the work is done: make sure the dev server is running (start it in the background if it isn't), call measure on it with the routes these files touch, and fix every error until it passes. If the dev server can't start, say why measure didn't run.`);
+      }
     }
   }
 
