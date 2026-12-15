@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Eyemark's hooks for Claude Code (docs/local-first.md, step 3). One script, six events:
+// Eyemark's hooks for Claude Code (docs/local-first.md, step 3). One script, eight events:
 //
 //   prompt    UserPromptSubmit. Notes which UI files git already sees as changed, and HEAD: what
 //             wasn't the agent's doing in the turn that starts. A typed /eyemark:discovery counts
@@ -17,12 +17,19 @@
 //             the agent at once. Every UI file edited is noted for the stop check. A file that
 //             holds what a task skill covers names it, once a session: a table, the data-views
 //             skill unless it's loaded; a form, the design skill's forms guide.
-//   measured  PostToolUse on Eyemark's measure. A PASS is noted; so is a run that couldn't get
+//   bash-start, bash-end  PreToolUse and PostToolUse on Bash. Note when this session's commands
+//             ran: a file git finds changed counts as the agent's only if it changed while one did.
+//             Another session in the same checkout, a formatter on save or a dev server writing a
+//             file isn't this agent's work, and isn't asked about.
+//   measured  PostToolUse on Eyemark's measure. Any run that measured is noted, PASS or FAIL: its
+//             answer already says what to fix, so asking again for the same change set changes
+//             nothing (the noise audit, docs/stop-hook-audit.md). So is a run that couldn't get
 //             past the app's sign-in.
 //   stop      Stop. Finds in git what changed this turn without the edit hook seeing it (Bash,
-//             scripts), and checks it. Errors there, or UI files changed since measure last
-//             passed: block once, with what to do. When measure can't sign in, it says so once a
-//             session instead, and stops asking until a run gets in.
+//             scripts), and checks it. Errors there, or UI files of this session's project changed
+//             since measure last ran: block once per change set, with what to do. The same files
+//             with the same content are never asked about twice. When measure can't sign in, it
+//             says so once a session instead, and stops asking until a run gets in.
 //
 // It never fails the agent's turn: anything unexpected (no server running, a timeout, a file it
 // can't read) ends in silence. What it reads: the hook's input, its notes, the UI files changed,
@@ -146,7 +153,7 @@ function ownFolder(dir) {
 // asked, what each file was when last checked, and git as the turn began.
 const noteFile = (session) => path.join(NOTES, `${String(session).replace(/[^\w.-]/g, "_")}.json`);
 function readNotes(session) {
-  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, blockedAt: 0, blockedToldAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0, loaded: {}, named: {}, variants: [] };
+  const empty = { edited: [], editedAt: 0, measuredAt: 0, askedAt: 0, askedSet: "", measuredSet: "", bash: {}, bashRuns: [], blockedAt: 0, blockedToldAt: 0, checked: {}, discoveredAt: 0, discoveryAskedAt: 0, redesignNudgedAt: 0, loaded: {}, named: {}, variants: [] };
   const file = noteFile(session);
   if (!ours(file, "isFile")) return empty;
   try {
@@ -329,8 +336,16 @@ function committed(root, from) {
   return out;
 }
 
-// The UI files that differ from the turn's start by the agent's doing.
-function changedSince(base) {
+// When this session's Bash commands ran since `from`: [start, end] pairs, a command still running
+// open-ended. A second of slack each side: file times and clocks are coarse.
+function bashWindows(notes, from) {
+  const runs = [...(notes.bashRuns ?? []), ...Object.values(notes.bash ?? {}).map((start) => [start, Infinity])];
+  return runs.filter(([, end]) => end >= from).map(([start, end]) => [start - 1000, end + 1000]);
+}
+
+// The UI files that differ from the turn's start by the agent's doing: changed while one of its
+// commands ran. Without `windows` (an older note), any change counts.
+function changedSince(base, windows) {
   const { root, head, files } = base;
   const found = new Set(committed(root, head));
   // In the middle of a merge, a rebase or a cherry-pick, what's changed is mostly someone else's.
@@ -342,7 +357,9 @@ function changedSince(base) {
     const file = path.join(root, rel);
     const now = fingerprint(file);
     if (!now || now === files[rel] || !isUi(root, rel)) continue;
-    out.push({ rel, file, now, at: Math.min(Math.floor(fs.statSync(file).mtimeMs), Date.now()) });
+    const at = Math.min(Math.floor(fs.statSync(file).mtimeMs), Date.now());
+    if (windows && !windows.some(([from, to]) => at >= from && at <= to)) continue;
+    out.push({ rel, file, now, at });
   }
   return out;
 }
@@ -356,14 +373,32 @@ function noteChanges(notes, changes) {
   }
 }
 
+// The change set: each UI file edited, with what it holds now. Asked about once; and a measure run
+// on it, pass or fail, means it was measured.
+// A file it can't read (gone, or never on this disk) counts by when it was last edited.
+function changeSet(files, editedAt) {
+  return crypto.createHash("sha1").update(files.map((f) => `${f}\0${fingerprint(f) ?? `unread ${editedAt}`}`).sort().join("\n")).digest("hex");
+}
+
+// Inside the session's project: its git repository, or its folder. A subagent's edits in a
+// worktree of its own are measured there, not asked of this session.
+function inSession(file, cwd) {
+  if (!cwd) return true;
+  const here = real(cwd);
+  const root = git(here, "rev-parse", "--show-toplevel")?.trim();
+  return [here, root && real(root)].some((dir) => dir && (file === dir || file.startsWith(`${dir}${path.sep}`)));
+}
+
 // ---------------------------------------------------------------------------------------------
 // The events
 
 function onPrompt(h) {
   const notes = readNotes(h.session_id);
   // The last turn was interrupted before it could stop: what it changed still counts.
-  if (notes.open && notes.base) noteChanges(notes, changedSince(notes.base));
+  if (notes.open && notes.base) noteChanges(notes, changedSince(notes.base, notes.base.at ? bashWindows(notes, notes.base.at) : undefined));
   notes.base = snapshot(h.cwd);
+  if (notes.base) notes.base.at = Date.now();
+  notes.bashRuns = [];
   notes.open = true;
   let nudge;
   if (typeof h.prompt === "string") {
@@ -485,9 +520,11 @@ async function onEdit(h) {
   const rel = slashes(path.relative(root, file));
   if (!isUi(root, rel)) return;
   const notes = readNotes(h.session_id);
-  if (!notes.edited.includes(file)) notes.edited.push(file);
+  if (inSession(file, h.cwd)) {
+    if (!notes.edited.includes(file)) notes.edited.push(file);
+    notes.editedAt = Date.now();
+  }
   if (!notes.variants?.includes(file) && holdsSwitcher(file)) (notes.variants ??= []).push(file);
-  notes.editedAt = Date.now();
   const hint = taskSkill(file, notes);
   writeNotes(h.session_id, notes);
   const quiet = () => hint && say({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: hint } });
@@ -571,6 +608,8 @@ function passed({ objects, texts }) {
 const SIGN_IN = /sign-in|sign(ed)? (us )?in|\bsession\b|\blog ?in\b|password/i;
 // Claude Code puts "Error: " before the text of a tool's error.
 const NO_ACCESS = /^(Error: )?(No saved session at|No login file at|storage_state takes|login takes) /;
+// Its findings that mean a page wasn't measured at all (src/access.ts, src/measure.ts).
+const UNMEASURED = ["access/gate", "measure/route-error"];
 function signInBlocked({ objects, texts }) {
   const why = [];
   for (const o of objects) for (const e of Array.isArray(o.errors) ? o.errors : []) if (e?.check === "access/gate" && typeof e.message === "string") why.push(e.message);
@@ -586,14 +625,23 @@ function onMeasured(h) {
   const got = answer(h.tool_response);
   const notes = readNotes(h.session_id);
   const blocked = !passed(got) && signInBlocked(got);
+  const ran = got.objects.some((o) => typeof o.pass === "boolean") || got.texts.some((t) => /^(PASS|FAIL)\b/m.test(t));
+  // A page that didn't load or was gated wasn't measured: a run like that doesn't count.
+  const unmeasured = got.objects.some((o) => Array.isArray(o.errors) && o.errors.some((e) => UNMEASURED.includes(e?.check))) || got.texts.some((t) => UNMEASURED.some((c) => t.includes(`- ${c} `)));
   if (passed(got)) {
     notes.measuredAt = Date.now();
     notes.edited = [];
+    notes.measuredSet = "";
+  } else if (ran && !blocked && !unmeasured) {
+    // It measured and failed: its answer lists what to fix. These changes were measured; an edit
+    // after this is a new change set.
+    notes.measuredAt = Date.now();
+    notes.measuredSet = changeSet(notes.edited, notes.editedAt);
   }
   if (blocked) {
     notes.blockedAt = Date.now();
     notes.blockedWhy = blocked;
-  } else if (got.objects.some((o) => typeof o.pass === "boolean") || got.texts.some((t) => /^(PASS|FAIL)\b/m.test(t))) {
+  } else if (ran) {
     // It got in and measured: whatever an earlier run said about signing in no longer holds.
     notes.blockedAt = 0;
     delete notes.blockedWhy;
@@ -601,10 +649,30 @@ function onMeasured(h) {
   writeNotes(h.session_id, notes);
 }
 
+// A Bash command starts and ends: the window in which a file it changed was changed.
+function onBashStart(h) {
+  const notes = readNotes(h.session_id);
+  notes.bash[String(h.tool_use_id ?? Date.now())] = Date.now();
+  writeNotes(h.session_id, notes);
+}
+function onBashEnd(h) {
+  const notes = readNotes(h.session_id);
+  const id = String(h.tool_use_id ?? "");
+  const now = Date.now();
+  // Its start unseen (an older plugin when it began): the window is the moment it ended.
+  const start = notes.bash[id] ?? now;
+  delete notes.bash[id];
+  // A start whose end never came (the session was killed) stops counting after a while.
+  for (const [k, at] of Object.entries(notes.bash)) if (at < now - 6 * 3600 * 1000) delete notes.bash[k];
+  notes.bashRuns = [...(notes.bashRuns ?? []), [start, now]].slice(-200);
+  writeNotes(h.session_id, notes);
+}
+
 async function onStop(h) {
   const notes = readNotes(h.session_id);
-  const changes = notes.base ? changedSince(notes.base) : [];
-  noteChanges(notes, changes);
+  const from = notes.base?.at;
+  const changes = notes.base ? changedSince(notes.base, from ? bashWindows(notes, from) : undefined) : [];
+  noteChanges(notes, changes.filter((c) => inSession(c.file, h.cwd)));
 
   const reasons = [];
   // Already continuing because of this hook: note what changed, ask nothing.
@@ -620,7 +688,10 @@ async function onStop(h) {
     }
     // Changed since measure passed, and since we last asked: asked once and nothing edited since
     // says nothing.
-    if (notes.edited.length && notes.editedAt > Math.max(notes.measuredAt, notes.askedAt)) {
+    // Once per change set: the same files with the same content, asked about or measured, aren't
+    // asked about again however their times moved (a checkout, a stash, a formatter).
+    const set = notes.edited.length ? changeSet(notes.edited, notes.editedAt) : "";
+    if (set && set !== notes.askedSet && set !== notes.measuredSet && notes.editedAt > Math.max(notes.measuredAt, notes.askedAt)) {
       if (notes.blockedAt > notes.askedAt) {
         // measure ran since we last asked and couldn't sign in: asking again would change nothing.
         // Said once a session; until a run gets in, no more asking.
@@ -630,15 +701,20 @@ async function onStop(h) {
         }
       } else {
         notes.askedAt = Date.now();
+        notes.askedSet = set;
         const from = real(h.cwd || process.cwd());
         const names = notes.edited.slice(-5).map((f) => plain(path.relative(from, f) || f));
-        reasons.push(`Eyemark: UI files changed (${names.join(", ")}${notes.edited.length > 5 ? ", …" : ""}) and measure hasn't passed since. Before saying the work is done: make sure the dev server is running (start it in the background if it isn't), call measure on it with the routes these files touch, and fix every error until it passes. If the dev server can't start, say why measure didn't run.`);
+        reasons.push(`Eyemark: UI files changed (${names.join(", ")}${notes.edited.length > 5 ? ", …" : ""}) and measure hasn't run on them. Before saying the work is done: make sure the dev server is running (start it in the background if it isn't), call measure on it with the routes these files touch, and fix every error it reports. If the dev server can't start, say why measure didn't run. Asked once for these changes.`);
       }
     }
   }
 
   // What was seen is seen: what follows is compared with now.
-  if (notes.base) notes.base = snapshot(notes.base.root);
+  if (notes.base) {
+    const next = snapshot(notes.base.root);
+    notes.base = next && { ...next, at: Date.now() };
+  }
+  notes.bashRuns = [];
   notes.open = reasons.length > 0;
   writeNotes(h.session_id, notes);
   if (reasons.length) say({ decision: "block", reason: reasons.join("\n\n") });
@@ -646,7 +722,7 @@ async function onStop(h) {
 
 try {
   const h = await input();
-  const on = { prompt: onPrompt, screen: onScreen, discovered: onDiscovered, edit: onEdit, measured: onMeasured, stop: onStop }[process.argv[2]];
+  const on = { prompt: onPrompt, screen: onScreen, discovered: onDiscovered, edit: onEdit, "bash-start": onBashStart, "bash-end": onBashEnd, measured: onMeasured, stop: onStop }[process.argv[2]];
   if (on && ownFolder(RUN_DIR) && ownFolder(NOTES)) await on(h);
 } catch {
   // Never in the agent's way.
